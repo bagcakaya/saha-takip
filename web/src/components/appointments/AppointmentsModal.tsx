@@ -118,6 +118,19 @@ export const AppointmentsModal: React.FC<AppointmentsModalProps> = ({ isOpen, on
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
+    const handleOpenEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ tab?: 'form' | 'open' | 'closed' }>).detail;
+      if (detail?.tab) {
+        setActiveTab(detail.tab);
+      }
+    };
+    window.addEventListener('saha:open-appointments-modal', handleOpenEvent);
+    return () => {
+      window.removeEventListener('saha:open-appointments-modal', handleOpenEvent);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!isOpen) return;
     const t = setInterval(() => setNowMs(Date.now()), 5000);
     return () => clearInterval(t);

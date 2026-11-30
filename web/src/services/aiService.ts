@@ -142,6 +142,7 @@ export type AiActionType =
   | 'create_note'         // İş Emri / Not Açma
   | 'create_service'      // Servis Kaydı Açma
   | 'create_accounting'   // Muhasebe Gelir veya Gider
+  | 'create_appointment'  // Randevu & Periyodik Hatırlatıcı Oluşturma (Ana Ekran Randevu Modalı)
   | 'create_follow_up'    // Süreli Takip / Cari Hatırlatıcı
   | 'system_query'        // Sistem verileri hakkında soru sorma / özet
   | 'general_chat';       // Genel asistan sohbeti
@@ -278,6 +279,15 @@ export interface AiParsedResponse {
     paymentMethod?: 'cash_register' | 'bank_transfer' | 'credit_card' | 'out_of_pocket';
     txDate?: string;
     txDescription?: string;
+
+    // create_appointment fields (Randevu Modalı):
+    appointmentCari?: string;
+    isManualCari?: boolean;
+    appointmentDescription?: string;
+    appointmentDate?: string; // YYYY-MM-DD
+    appointmentTime?: string; // HH:mm
+    repeatMinutes?: number;   // Kaç dakikada bir hatırlatılacağı (örn: 15, 30, 60, 1440, 0)
+    repeatLabel?: string;
 
     // create_follow_up fields:
     followUpCari?: string;
@@ -468,7 +478,7 @@ export const AiService = {
       if (openAiOrKey) {
         try {
           const res = await this.callOpenAiOrOpenRouterApi(trimmed, context, openAiOrKey, selectedModel);
-          if (res) return res;
+          if (res) return this.normalizeAppointmentIntent(trimmed, res, context);
         } catch (err) {
           console.warn('[AiService] OpenAI/OpenRouter çağrısı başarısız oldu, yedek modele geçiliyor:', err);
         }
@@ -476,13 +486,13 @@ export const AiService = {
       if (geminiKey) {
         try {
           const res = await this.callGeminiApi(trimmed, context, geminiKey, 'gemini-2.5-pro');
-          if (res) return res;
+          if (res) return this.normalizeAppointmentIntent(trimmed, res, context);
         } catch {}
       }
       if (groqKey) {
         try {
           const res = await this.callGroqApi(trimmed, context, groqKey, 'groq-llama-4-maverick');
-          if (res) return res;
+          if (res) return this.normalizeAppointmentIntent(trimmed, res, context);
         } catch {}
       }
     } else if (selectedModel.startsWith('groq-')) {
@@ -490,7 +500,7 @@ export const AiService = {
       if (groqKey) {
         try {
           const groqResult = await this.callGroqApi(trimmed, context, groqKey, selectedModel);
-          if (groqResult) return groqResult;
+          if (groqResult) return this.normalizeAppointmentIntent(trimmed, groqResult, context);
         } catch (err) {
           console.warn('[AiService] Groq API çağrısı başarısız oldu, yedek modele geçiliyor:', err);
         }
@@ -498,13 +508,13 @@ export const AiService = {
       if (geminiKey) {
         try {
           const geminiFallback = await this.callGeminiApi(trimmed, context, geminiKey, 'gemini-2.5-pro');
-          if (geminiFallback) return geminiFallback;
+          if (geminiFallback) return this.normalizeAppointmentIntent(trimmed, geminiFallback, context);
         } catch {}
       }
       if (openAiOrKey) {
         try {
           const orFallback = await this.callOpenAiOrOpenRouterApi(trimmed, context, openAiOrKey, 'claude-3-7-sonnet');
-          if (orFallback) return orFallback;
+          if (orFallback) return this.normalizeAppointmentIntent(trimmed, orFallback, context);
         } catch {}
       }
     } else {
@@ -512,7 +522,7 @@ export const AiService = {
       if (geminiKey) {
         try {
           const geminiResult = await this.callGeminiApi(trimmed, context, geminiKey, selectedModel);
-          if (geminiResult) return geminiResult;
+          if (geminiResult) return this.normalizeAppointmentIntent(trimmed, geminiResult, context);
         } catch (err) {
           console.warn('[AiService] Gemini API çağrısı başarısız oldu, yedek modele geçiliyor:', err);
         }
@@ -520,19 +530,98 @@ export const AiService = {
       if (groqKey) {
         try {
           const groqFallback = await this.callGroqApi(trimmed, context, groqKey, 'groq-llama-4-maverick');
-          if (groqFallback) return groqFallback;
+          if (groqFallback) return this.normalizeAppointmentIntent(trimmed, groqFallback, context);
         } catch {}
       }
       if (openAiOrKey) {
         try {
           const orFallback = await this.callOpenAiOrOpenRouterApi(trimmed, context, openAiOrKey, 'gpt-4.1');
-          if (orFallback) return orFallback;
+          if (orFallback) return this.normalizeAppointmentIntent(trimmed, orFallback, context);
         } catch {}
       }
     }
 
     // Yerel Kural Tabanlı ERP Zekâ Motoru v2 (Sıfır Token / Çevrimdışı Çalışır)
     return this.parseWithLocalRules(trimmed, context);
+  },
+
+  /**
+   * Kullanıcı "randevu" istediğinde LLM yanlışlıkla 'create_follow_up' döndürürse
+   * otomatik olarak 'create_appointment' (Ana Ekran Randevu Modalı) aksiyonuna dönüştürür.
+   */
+  normalizeAppointmentIntent(
+    userPrompt: string,
+    res: AiParsedResponse,
+    context: AiContextData
+  ): AiParsedResponse {
+    const lower = userPrompt.toLocaleLowerCase('tr');
+    const mentionsRandevu = lower.includes('randevu');
+
+    if (
+      res.actionType === 'create_appointment' ||
+      (mentionsRandevu && res.actionType === 'create_follow_up')
+    ) {
+      const localRuleFallback = this.parseWithLocalRules(userPrompt, context);
+      const rawDate =
+        res.data.appointmentDate ||
+        (res.data.followUpDate ? String(res.data.followUpDate).split('T')[0] : undefined) ||
+        res.data.reminderDate ||
+        localRuleFallback.data.appointmentDate ||
+        new Date().toISOString().split('T')[0];
+      const rawTime =
+        res.data.appointmentTime ||
+        (res.data.followUpDate && String(res.data.followUpDate).includes('T')
+          ? String(res.data.followUpDate).split('T')[1]?.slice(0, 5)
+          : undefined) ||
+        res.data.reminderTime ||
+        localRuleFallback.data.appointmentTime ||
+        '10:00';
+      const cari =
+        res.data.appointmentCari ||
+        res.data.followUpCari ||
+        res.data.cariName ||
+        localRuleFallback.data.appointmentCari ||
+        'Genel Randevu';
+      const isRegistered = (context.cariler || []).some(
+        (c) => c.trim().toLocaleLowerCase('tr') === cari.trim().toLocaleLowerCase('tr')
+      );
+      const repeatMins =
+        res.data.repeatMinutes !== undefined
+          ? Number(res.data.repeatMinutes)
+          : localRuleFallback.data.repeatMinutes ?? 30;
+      const repeatLabel =
+        res.data.repeatLabel ||
+        localRuleFallback.data.repeatLabel ||
+        (repeatMins <= 0
+          ? 'Sadece Randevu Saatinde'
+          : repeatMins % 60 === 0
+          ? `${repeatMins / 60} Saatte Bir`
+          : `${repeatMins} Dakikada Bir`);
+
+      return {
+        ...res,
+        actionType: 'create_appointment',
+        title: 'Yeni Randevu & Periyodik Hatırlatıcı',
+        data: {
+          ...res.data,
+          appointmentCari: cari,
+          cariName: cari,
+          isManualCari: !isRegistered,
+          appointmentDescription:
+            res.data.appointmentDescription ||
+            res.data.followUpDescription ||
+            userPrompt,
+          appointmentDate: rawDate,
+          appointmentTime: rawTime,
+          reminderDate: rawDate,
+          reminderTime: rawTime,
+          repeatMinutes: repeatMins,
+          repeatLabel,
+        },
+      };
+    }
+
+    return res;
   },
 
   /**
@@ -608,15 +697,16 @@ Aşağıdaki 'actionType' seçeneklerinden en uygun olanını seç:
 1. 'create_note': SADECE kullanıcı açıkça personele görev atamak veya iş emri/not açmak istediğinde ('Ahmet'e iş emri aç', 'görev ata', 'not ekle' vb.).
 2. 'create_service': Müşteri/şube için teknik servis, müdahale veya montaj kaydı açma.
 3. 'create_accounting': Gelir tahsilatı veya gider masrafı işleme. (Ödeme yöntemi: cash_register=kasadan, bank_transfer=havale, credit_card=kredi kartı, out_of_pocket=cepten).
-4. 'create_follow_up': Cari bazlı zaman ayarlı randevu, arama veya ödeme takibi.
-5. 'system_query': Sistem verilerini sorma (mesai ve puantaj, maaş dökümü, bekleyen servisler, iş emirleri, masraflar, kasa durumu vb.).
-6. 'general_chat': Diğer genel sorular veya tebrik/selamlama.
+4. 'create_appointment': Kullanıcı "randevu", "randevu oluştur", "randevu kur", "randevu ekle", "randevu al", "toplantı randevusu" dediğinde MUTLAKA 'create_appointment' seç! (ASLA 'create_follow_up' seçme!). Cari listede varsa tam adını, yoksa kullanıcının söylediği manuel cari/kişi adını 'appointmentCari' alanına yaz. Tarih ('appointmentDate': YYYY-MM-DD), saat ('appointmentTime': HH:mm) ve ne kadarda bir hatırlatılacağını dakika cinsinden ('repeatMinutes': örn 15 dk=15, 30 dk=30, 1 saat=60, 2 saat=120, günde bir=1440, belirtilmediyse 30) doldur.
+5. 'create_follow_up': SADECE kullanıcı açıkça "süreli takip aç" veya "cari takip alarmı kur" dediğinde ve "randevu" kelimesi geçmediğinde kullan.
+6. 'system_query': Sistem verilerini sorma (mesai ve puantaj, maaş dökümü, bekleyen servisler, iş emirleri, masraflar, kasa durumu vb.).
+7. 'general_chat': Diğer genel sorular veya tebrik/selamlama.
 
 ÇOK ÖNEMLİ KURALLAR:
 - Yanıtı YALNIZCA geçerli bir JSON nesnesi olarak ver (Markdown kod blokları, backtick veya fazladan metin EKLEME).
 - Şema:
 {
-  "actionType": "create_note" | "create_service" | "create_accounting" | "create_follow_up" | "system_query" | "general_chat",
+  "actionType": "create_note" | "create_service" | "create_accounting" | "create_appointment" | "create_follow_up" | "system_query" | "general_chat",
   "title": "Kısa ve anlaşılır Türkçe başlık",
   "explanation": "Kullanıcıya gösterilecek kibar açıklama veya soruya verilen detaylı cevap",
   "confidence": 0.95,
@@ -642,6 +732,13 @@ Aşağıdaki 'actionType' seçeneklerinden en uygun olanını seç:
     "paymentMethod": "cash_register" | "bank_transfer" | "credit_card" | "out_of_pocket",
     "txDate": "YYYY-MM-DD",
     "txDescription": "...",
+    "appointmentCari": "...",
+    "isManualCari": false,
+    "appointmentDescription": "...",
+    "appointmentDate": "YYYY-MM-DD",
+    "appointmentTime": "HH:mm",
+    "repeatMinutes": 30,
+    "repeatLabel": "30 Dakikada Bir",
     "followUpCari": "...",
     "followUpDescription": "...",
     "followUpDate": "YYYY-MM-DDTHH:mm",
@@ -1663,14 +1760,118 @@ Aşağıdaki 'actionType' seçeneklerinden en uygun olanını seç:
     }
 
     // -------------------------------------------------------------
-    // AKSİYON 5: SÜRELİ TAKİP (create_follow_up)
+    // AKSİYON 5A: RANDEVU & PERİYODİK HATIRLATICI (create_appointment)
+    // -------------------------------------------------------------
+    const isAppointmentAction =
+      !isQuestion &&
+      (lower.includes('randevu') ||
+        lower.includes('toplantı kur') ||
+        lower.includes('toplantı oluştur') ||
+        (lower.includes('dakikada bir') && lower.includes('hatırlat')) ||
+        (lower.includes('saatte bir') && lower.includes('hatırlat')));
+
+    if (isAppointmentAction) {
+      let apptDate = targetDate;
+      let apptTime = targetTime;
+
+      // Eğer saat açıkça belirtilmediyse ("saat X" yoksa), "+X saat sonra" veya varsayılan 2 saat sonrasını kullan
+      const relHourMatch = prompt.match(/(\d+)\s*saat\s*sonra/i);
+      const relMinMatch = prompt.match(/(\d+)\s*(?:dakika|dk)\s*sonra/i);
+      if (relHourMatch) {
+        const d = new Date(Date.now() + parseInt(relHourMatch[1], 10) * 3600000);
+        apptDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        apptTime = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      } else if (relMinMatch) {
+        const d = new Date(Date.now() + parseInt(relMinMatch[1], 10) * 60000);
+        apptDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        apptTime = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      } else if (!timeMatch && apptDate === todayStr) {
+        const d = new Date(Date.now() + 2 * 3600000);
+        apptDate = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        apptTime = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      }
+
+      // Periyodik hatırlatma sıklığını (repeatMinutes) metinden çıkar
+      let repeatMinutes = 30;
+      const repeatMatch = prompt.match(/(\d+)\s*(dakika|dk|saat|gün)(?:da|de|ta|te)?\s*bir/i);
+      if (repeatMatch) {
+        const val = Math.max(1, parseInt(repeatMatch[1], 10) || 30);
+        const unit = repeatMatch[2].toLowerCase();
+        if (unit.startsWith('gün')) repeatMinutes = val * 1440;
+        else if (unit.startsWith('saat')) repeatMinutes = val * 60;
+        else repeatMinutes = val;
+      } else if (lower.includes('yarım saatte bir')) {
+        repeatMinutes = 30;
+      } else if (lower.includes('saatte bir') || lower.includes('her saat')) {
+        repeatMinutes = 60;
+      } else if (lower.includes('günde bir') || lower.includes('her gün')) {
+        repeatMinutes = 1440;
+      } else if (lower.includes('tek sefer') || lower.includes('sadece randevu saatinde')) {
+        repeatMinutes = 0;
+      }
+
+      const repeatLabel =
+        repeatMinutes <= 0
+          ? 'Sadece Randevu Saatinde'
+          : repeatMinutes % 1440 === 0
+          ? repeatMinutes === 1440
+            ? 'Günde 1 Kez (24 Saatte Bir)'
+            : `${repeatMinutes / 1440} Günde Bir`
+          : repeatMinutes % 60 === 0
+          ? repeatMinutes === 60
+            ? '1 Saatte Bir'
+            : `${repeatMinutes / 60} Saatte Bir`
+          : `${repeatMinutes} Dakikada Bir`;
+
+      // Manuel cari adı çıkarımı (eğer kayıtlı carilerde eşleşmediyse)
+      let finalCari = matchedCari;
+      let isManualCari = false;
+      if (!finalCari) {
+        const manualMatch =
+          prompt.match(/^([A-ZÇĞİÖŞÜa-zçğıöşü0-9\s.&-]{2,35}?)\s+(?:için|ile|carisine|müşterisine|firmasına|adına)\b/i) ||
+          prompt.match(/(?:cari|müşteri|firma)\s*[:=-]?\s*([A-ZÇĞİÖŞÜa-zçğıöşü0-9\s.&-]{2,35}?)(?:,|\.|için|yarın|bugün|saat|randevu|$)/i);
+        if (manualMatch && manualMatch[1]) {
+          const candidate = manualMatch[1]
+            .replace(/\b(bugün|yarın|acil|yeni|bir|bana)\b/gi, '')
+            .trim();
+          if (candidate.length >= 2) {
+            finalCari = candidate;
+            isManualCari = true;
+          }
+        }
+      }
+
+      const displayCari = finalCari || 'Genel Randevu';
+
+      return {
+        actionType: 'create_appointment',
+        title: 'Yeni Randevu & Periyodik Hatırlatıcı',
+        explanation: `"${displayCari}" için ${apptDate} saat ${apptTime} tarihine randevu ve ${repeatLabel.toLowerCase()} bildirim hatırlatıcısı hazırlandı.`,
+        confidence: 0.96,
+        provider: 'local_nlp',
+        data: {
+          appointmentCari: displayCari,
+          isManualCari,
+          appointmentDescription: prompt,
+          appointmentDate: apptDate,
+          appointmentTime: apptTime,
+          repeatMinutes,
+          repeatLabel,
+          cariName: displayCari,
+          reminderDate: apptDate,
+          reminderTime: apptTime,
+        },
+      };
+    }
+
+    // -------------------------------------------------------------
+    // AKSİYON 5B: SÜRELİ TAKİP (create_follow_up - Sadece süreli takip / alarm kur dendiğinde)
     // -------------------------------------------------------------
     const isFollowUpAction =
       !isQuestion &&
       (lower.includes('görüş') ||
         lower.includes('ara') ||
         lower.includes('hatırlat') ||
-        lower.includes('randevu') ||
         lower.includes('süreli takip') ||
         lower.includes('alarm kur')) &&
       matchedCari;

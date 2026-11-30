@@ -17,6 +17,8 @@ import {
   Settings2,
   Trash2,
   HelpCircle,
+  CalendarClock,
+  Repeat,
 } from 'lucide-react';
 import { useStorage } from '../../context/StorageContext';
 import { useAuth } from '../../context/AuthContext';
@@ -54,6 +56,7 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     addService,
     addAccountingTransaction,
     addTimedFollowUp,
+    addAppointment,
   } = useStorage();
 
   const [prompt, setPrompt] = useState('');
@@ -73,6 +76,10 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   const [hasOpenAiOrKey, setHasOpenAiOrKey] = useState(false);
 
   const recognitionRef = useRef<any>(null);
+  const shouldKeepListeningRef = useRef<boolean>(false);
+  const basePromptBeforeSpeechRef = useRef<string>('');
+  const finalTranscriptAccumRef = useRef<string>('');
+  const silenceTimerRef = useRef<any>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   // Load API Keys & Selected Model on Mount
@@ -271,8 +278,21 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
   }, [users, cariler, branches, accountingData, notes, services, attendanceRecords, salaryRecords, leaveRequests, returnWarrantyItems]);
 
   // --------------------------------------------------------------------------
-  // Web Speech API Voice Recognition (Browser Native - Free & Unlimited)
+  // Web Speech API Voice Recognition (Kesintisiz & Otomatik Devam Eden Dinleme)
   // --------------------------------------------------------------------------
+  const resetSilenceTimer = () => {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+    }
+    // Kullanıcı 20 saniye boyunca hiç konuşmazsa mikrofonu güvenli şekilde kapat;
+    // konuşurken cümle aralarında nefes aldığında veya duraksadığında ASLA kapatma!
+    silenceTimerRef.current = setTimeout(() => {
+      if (shouldKeepListeningRef.current) {
+        stopListening();
+      }
+    }, 20000);
+  };
+
   const startListening = () => {
     const SpeechRecognition =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
@@ -283,46 +303,120 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
     }
 
     try {
+      shouldKeepListeningRef.current = false;
       if (recognitionRef.current) {
-        recognitionRef.current.abort();
+        try {
+          recognitionRef.current.onend = null;
+          recognitionRef.current.abort();
+        } catch {}
       }
 
-      const recognition = new SpeechRecognition();
-      recognition.lang = 'tr-TR';
-      recognition.continuous = false;
-      recognition.interimResults = false;
+      basePromptBeforeSpeechRef.current = prompt.trim();
+      finalTranscriptAccumRef.current = '';
+      shouldKeepListeningRef.current = true;
+      setIsListening(true);
+      resetSilenceTimer();
 
-      recognition.onstart = () => {
-        setIsListening(true);
+      const createAndStartRecognition = () => {
+        if (!shouldKeepListeningRef.current) return;
+        const recognition = new SpeechRecognition();
+        recognition.lang = 'tr-TR';
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.maxAlternatives = 1;
+
+        recognition.onstart = () => {
+          setIsListening(true);
+          resetSilenceTimer();
+        };
+
+        recognition.onresult = (event: any) => {
+          resetSilenceTimer();
+          let sessionFinal = '';
+          let sessionInterim = '';
+
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const res = event.results[i];
+            const text = (res?.[0]?.transcript || '').trim();
+            if (!text) continue;
+            if (res.isFinal) {
+              sessionFinal += (sessionFinal ? ' ' : '') + text;
+            } else {
+              sessionInterim += (sessionInterim ? ' ' : '') + text;
+            }
+          }
+
+          if (sessionFinal) {
+            finalTranscriptAccumRef.current = [
+              finalTranscriptAccumRef.current.trim(),
+              sessionFinal.trim(),
+            ]
+              .filter(Boolean)
+              .join(' ');
+          }
+
+          const combined = [
+            basePromptBeforeSpeechRef.current,
+            finalTranscriptAccumRef.current,
+            sessionInterim,
+          ]
+            .filter(Boolean)
+            .join(' ');
+
+          setPrompt(combined);
+        };
+
+        recognition.onerror = (e: any) => {
+          const errCode = e?.error || '';
+          // 'no-speech' durumunda kullanıcı henüz konuşmaya başlamamış veya düşünüyordur; hemen kapatma!
+          if (errCode === 'no-speech' && shouldKeepListeningRef.current) {
+            return;
+          }
+          if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+            console.warn('Mikrofon izni reddedildi:', e);
+            shouldKeepListeningRef.current = false;
+            setIsListening(false);
+          }
+        };
+
+        recognition.onend = () => {
+          // Tarayıcı kısa bir duraksamada oturumu sonlandırdıysa ve kullanıcı henüz "Durdur" demediyse kaldığı yerden anında devam et!
+          if (shouldKeepListeningRef.current) {
+            setTimeout(() => {
+              if (shouldKeepListeningRef.current) {
+                try {
+                  createAndStartRecognition();
+                } catch {
+                  setIsListening(false);
+                }
+              }
+            }, 120);
+          } else {
+            setIsListening(false);
+          }
+        };
+
+        recognitionRef.current = recognition;
+        recognition.start();
       };
 
-      recognition.onresult = (event: any) => {
-        const transcript = event.results?.[0]?.[0]?.transcript || '';
-        if (transcript) {
-          setPrompt((prev) => (prev ? `${prev} ${transcript}` : transcript));
-        }
-      };
-
-      recognition.onerror = (e: any) => {
-        console.warn('Ses tanıma hatası:', e);
-        setIsListening(false);
-      };
-
-      recognition.onend = () => {
-        setIsListening(false);
-      };
-
-      recognitionRef.current = recognition;
-      recognition.start();
+      createAndStartRecognition();
     } catch (err) {
       console.warn('Mikrofon başlatılamadı:', err);
+      shouldKeepListeningRef.current = false;
       setIsListening(false);
     }
   };
 
   const stopListening = () => {
+    shouldKeepListeningRef.current = false;
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
     if (recognitionRef.current) {
       try {
+        recognitionRef.current.onend = null;
         recognitionRef.current.stop();
       } catch {}
     }
@@ -426,6 +520,36 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
           `${amt.toLocaleString('tr-TR')} ₺ tutarındaki ${data.txType === 'income' ? 'gelir' : 'gider'} kaydı muhasebeye işlendi!`
         );
         if (onNavigateTab) onNavigateTab('accounting');
+      } else if (actionType === 'create_appointment') {
+        const apptDate = data.appointmentDate || data.reminderDate || new Date().toISOString().split('T')[0];
+        const apptTime = data.appointmentTime || data.reminderTime || '10:00';
+        const repeatMins = data.repeatMinutes !== undefined ? Number(data.repeatMinutes) : 30;
+        const repeatLabel =
+          data.repeatLabel ||
+          (repeatMins <= 0
+            ? 'Sadece Randevu Saatinde'
+            : repeatMins % 60 === 0
+            ? `${repeatMins / 60} Saatte Bir`
+            : `${repeatMins} Dakikada Bir`);
+
+        await addAppointment({
+          cariName: data.appointmentCari || data.cariName || 'Genel Randevu',
+          isManualCari: Boolean(data.isManualCari),
+          description: data.appointmentDescription || prompt,
+          appointmentDate: apptDate,
+          appointmentTime: apptTime,
+          repeatMinutes: repeatMins,
+          repeatLabel,
+          remindBeforeDue: true,
+        });
+
+        setActionSuccessMessage('Randevu ve periyodik bildirim hatırlatıcısı oluşturuldu! Açık Randevulara yönlendiriliyorsunuz...');
+        if (onNavigateTab) onNavigateTab('home');
+        setTimeout(() => {
+          window.dispatchEvent(
+            new CustomEvent('saha:open-appointments-modal', { detail: { tab: 'open' } })
+          );
+        }, 120);
       } else if (actionType === 'create_follow_up') {
         await addTimedFollowUp({
           cariName: data.followUpCari || 'Genel Cari',
@@ -918,6 +1042,10 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
               <div className="flex flex-wrap gap-1.5">
                 {[
                   {
+                    label: '📅 Randevu Kur',
+                    text: "Maya Pastanesi için yarın saat 14:30'a sözleşme görüşmesi randevusu oluştur, 30 dakikada bir hatırlat",
+                  },
+                  {
                     label: '💼 İş Emri Aç',
                     text: "Ahmet ustaya yarın 10:00'da Maya Pastanesine fırın rezistansı arızası için iş emri aç",
                   },
@@ -982,6 +1110,11 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
                       ) : (
                         <TrendingDown className="w-5 h-5" />
                       )}
+                    </div>
+                  )}
+                  {parsedResponse.actionType === 'create_appointment' && (
+                    <div className="p-2 rounded-xl bg-cyan-100 text-cyan-600 dark:bg-cyan-950/60 dark:text-cyan-400">
+                      <CalendarClock className="w-5 h-5" />
                     </div>
                   )}
                   {parsedResponse.actionType === 'create_follow_up' && (
@@ -1062,9 +1195,21 @@ export const AiAssistantModal: React.FC<AiAssistantModalProps> = ({
 
                   {parsedResponse.data.reminderDate && (
                     <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-100 dark:border-slate-800">
-                      <span className="text-[10px] font-bold text-slate-400 block uppercase">Zaman / Alarm</span>
+                      <span className="text-[10px] font-bold text-slate-400 block uppercase">Randevu / Alarm Zamanı</span>
                       <span className="font-extrabold text-slate-800 dark:text-slate-200">
                         {parsedResponse.data.reminderDate} {parsedResponse.data.reminderTime || ''}
+                      </span>
+                    </div>
+                  )}
+
+                  {parsedResponse.data.repeatLabel && (
+                    <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/50">
+                      <span className="text-[10px] font-bold text-amber-600 dark:text-amber-400 block uppercase flex items-center gap-1">
+                        <Repeat className="w-3 h-3" />
+                        Bildirim Hatırlatma Sıklığı
+                      </span>
+                      <span className="font-extrabold text-amber-800 dark:text-amber-200">
+                        {parsedResponse.data.repeatLabel}
                       </span>
                     </div>
                   )}
