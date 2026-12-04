@@ -725,14 +725,12 @@ async function runShiftWatchdog(port = 3001) {
                       d.pushSubscriptionId &&
                       !String(d.pushSubscriptionId).startsWith('SQL-')
                   )
-                  .sort((a, b) => {
-                    if (Boolean(b.isStandalone) !== Boolean(a.isStandalone)) {
-                      return b.isStandalone ? 1 : -1;
-                    }
-                    return new Date(b.lastSeen || 0).getTime() - new Date(a.lastSeen || 0).getTime();
-                  })
+                  .sort(
+                    (a, b) =>
+                      new Date(b.lastSeen || 0).getTime() - new Date(a.lastSeen || 0).getTime()
+                  )
               : [];
-            const subIds = userDevs.length > 0 ? [userDevs[0].pushSubscriptionId] : [];
+            const subIds = Array.from(new Set(userDevs.map((d) => d.pushSubscriptionId))).slice(0, 3);
 
             const nextRemAt =
               repeatMins > 0 ? clock.nowMs + repeatMins * 60 * 1000 : undefined;
@@ -818,16 +816,16 @@ async function runShiftWatchdog(port = 3001) {
         );
         if (!win) continue;
 
-        // +15dk vardiya giriş hatırlatması SADECE +15. dakika ile +30. dakika arasında çalışır (Saatler sonra ASLA tetiklenmez!)
+        // +15dk vardiya giriş hatırlatması +15. dakika ile +45. dakika arasında çalışır (Saatler sonra ASLA tetiklenmez!)
         const inCheckinWindow =
           clock.nowMs >= win.targetCheckIn15mMs &&
           clock.nowMs < win.shiftEndMs &&
-          clock.nowMs - win.shiftStartMs <= 30 * 60 * 1000;
+          clock.nowMs - win.shiftStartMs <= 45 * 60 * 1000;
 
-        // +5dk / +10dk vardiya çıkış hatırlatması SADECE vardiya bitişinden sonraki +5. dakika ile +25. dakika arasında çalışır
+        // +5dk / +10dk vardiya çıkış hatırlatması vardiya bitişinden sonraki +5. dakika ile +40. dakika arasında çalışır
         const inCheckoutWindow =
           clock.nowMs >= win.target5mMs &&
-          clock.nowMs - win.shiftEndMs <= 25 * 60 * 1000;
+          clock.nowMs - win.shiftEndMs <= 40 * 60 * 1000;
 
         if (inCheckinWindow || inCheckoutWindow) {
           activeCandidates.push({
@@ -901,16 +899,35 @@ async function runShiftWatchdog(port = 3001) {
               d.pushSubscriptionId &&
               !String(d.pushSubscriptionId).startsWith('SQL-')
           )
-          .sort((a, b) => {
-            // Önce PWA (isStandalone: true), sonra en son görülen (lastSeen) cihazı tercih et
-            if (Boolean(b.isStandalone) !== Boolean(a.isStandalone)) {
-              return b.isStandalone ? 1 : -1;
-            }
-            return new Date(b.lastSeen || 0).getTime() - new Date(a.lastSeen || 0).getTime();
-          });
+          .sort(
+            (a, b) =>
+              new Date(b.lastSeen || 0).getTime() - new Date(a.lastSeen || 0).getTime()
+          );
         if (userDevs.length === 0) return [];
-        // Aynı telefonda hem eski tarayıcı sekmesi (Samsung Browser) hem PWA (İş Takip) çift bildirim düşmesini önlemek için en güncel aktif aboneliği seç
-        return [userDevs[0].pushSubscriptionId];
+        // En son aktif olan 3 benzersiz cihaz aboneliğini al (eski pasif PWA kaydının güncel telefonu ezmesini engeller; collapse_id çift bildirimi önler)
+        return Array.from(new Set(userDevs.map((d) => d.pushSubscriptionId))).slice(0, 3);
+      };
+
+      const cancelScheduledOneSignalIds = async (rawIds) => {
+        if (!rawIds) return;
+        const apiKey = getOneSignalApiKey();
+        if (!apiKey) return;
+        const ids = String(rawIds)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        await Promise.allSettled(
+          ids.map((id) =>
+            fetchWithTimeout(
+              `https://onesignal.com/api/v1/notifications/${id}?app_id=${ONESIGNAL_APP_ID}`,
+              {
+                method: 'DELETE',
+                headers: { Authorization: `Basic ${apiKey}` },
+              },
+              4000
+            )
+          )
+        );
       };
 
       const pruneOldAlertLogs = () => {
@@ -987,7 +1004,7 @@ async function runShiftWatchdog(port = 3001) {
             !inMemorySentAlerts.has(key5m);
           const needs10m =
             clock.nowMs >= target10mMs &&
-            clock.nowMs <= shiftEndMs + 25 * 60 * 1000 &&
+            clock.nowMs <= shiftEndMs + 40 * 60 * 1000 &&
             !alertLogs[key10m] &&
             !inMemorySentAlerts.has(key10m);
 
@@ -1006,6 +1023,9 @@ async function runShiftWatchdog(port = 3001) {
               const activeRecord = checkoutStatus.activeRecord;
 
               if (needs5m) {
+                if (activeRecord && activeRecord.shiftCheckout5mNotificationId) {
+                  await cancelScheduledOneSignalIds(activeRecord.shiftCheckout5mNotificationId);
+                }
                 alertLogs[key5m] = clock.nowMs;
                 recordDiskAlertSent(key5m, clock.nowMs);
                 pruneOldAlertLogs();
@@ -1033,6 +1053,9 @@ async function runShiftWatchdog(port = 3001) {
                 });
                 dispatchedAlerts.push(key5m);
               } else if (needs10m) {
+                if (activeRecord && activeRecord.shiftCheckout10mNotificationId) {
+                  await cancelScheduledOneSignalIds(activeRecord.shiftCheckout10mNotificationId);
+                }
                 alertLogs[key10m] = clock.nowMs;
                 recordDiskAlertSent(key10m, clock.nowMs);
                 pruneOldAlertLogs();

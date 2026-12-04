@@ -22,6 +22,8 @@ type DedupAlertType = '5m' | '10m' | 'staff' | 'admin' | '20m';
 type CheckinDedupAlertType = '15m';
 
 const inFlightAlertKeys = new Set<string>();
+const inFlightArmKeys = new Set<string>();
+const CLOUD_ARMED_PREFIX = '@shift_cloud_armed_';
 
 function normalizeShiftTimeKey(timeStr?: string, fallback: string = '0900'): string {
   if (!timeStr) return fallback;
@@ -481,29 +483,209 @@ export const ShiftReminderService = {
   },
 
   /**
-   * KESİN KURAL:
-   * Vardiya çıkış bildirimleri sabah işe girişte OneSignal sunucusuna saatler öncesinden ZAMANLANMAZ!
-   * Önceden zamanlanan bildirimler, personel vardiya saatinde çıkış yapsa bile OneSignal kuyruğunda kalarak
-   * yanlış bildirim gitmesine yol açabilmektedir.
-   * Bunun yerine bildirimler yalnızca vardiya bitiminden +5 dk ve +10 dk sonra personel HALA çıkış yapmamışsa
-   * canlı veritabanı kontrolü yapılarak SADECE ilgili personele gönderilir (Yöneticiye ASLA bildirim gitmez).
+   * ÇİFT KATMANLI VARDİYA ÇIKIŞ GÜVENCESİ (ONESIGNAL BULUT ZAMANLAMASI):
+   * - Personel işe giriş yaptığında (veya açık mesaisi varken) vardiya bitişinden +5 dk ve +10 dk sonrası için
+   *   OneSignal bulutuna zamanlı (send_after) bildirim kurar.
+   * - Böylece akşam mesai bitiminde yerel sunucu (OFIS PC) kapatılsa / uyku moduna girse ve hiçbir tarayıcı açık
+   *   olmasa dahi kilitli telefona +5 dk ve +10 dk çıkış hatırlatmaları %100 ulaşır!
+   * - Personel zamanında çıkış yaptığında hem istemci (cancelShiftCheckoutReminders) hem de sunucu (server.js)
+   *   bu zamanlanmış bildirim ID'lerini OneSignal üzerinden anında siler (yanlış bildirim asla gitmez).
+   * - Yöneticiye ASLA gecikme bildirimi zamanlanmaz; yalnızca vardiya tanımlı ilgili personele zamanlanır.
    */
-  async scheduleShiftCheckoutReminders(_params: {
+  async scheduleShiftCheckoutReminders(params: {
     record: AttendanceRecord;
     shift: ShiftDefinition;
+    assignment?: ShiftAssignment;
     companyCode: string;
   }): Promise<{
+    shift5mId?: string;
     shiftStaffId?: string;
     shiftAdminId?: string;
     shift10mId?: string;
     shift20mId?: string;
   }> {
+    const { record, shift, assignment, companyCode } = params;
+    if (
+      !record ||
+      !record.userId ||
+      record.checkOutTime ||
+      record.status === 'completed' ||
+      record.status === 'pending_checkout_approval' ||
+      record.checkInApprovalStatus === 'rejected'
+    ) {
+      return {};
+    }
+
+    const timestamps = this.calculateShiftTimestamps(shift, assignment);
+    if (!timestamps) return {};
+
+    const now = Date.now();
+    const { target5mMs, target10mMs } = timestamps;
+    const shiftEndStr = shift.endTime || assignment?.endTime || '18:00';
+    const cleanEndKey = normalizeShiftTimeKey(shiftEndStr, '1800');
+    const dateStr = record.date || this.getTodayDateString();
+    const comp = (companyCode || record.companyCode || 'POLATLAR').trim().toUpperCase();
+
+    let shift5mId: string | undefined;
+    let shift10mId: string | undefined;
+
+    if (target5mMs - now > 20000) {
+      try {
+        const res5m = await OneSignalService.sendPushNotification({
+          title: '🔔 Vardiya Çıkış Hatırlatması (5. Dakika)',
+          message: `Saat ${shiftEndStr} vardiyanız 5 dakika önce sona erdi ancak henüz işten çıkış yapmadınız. Lütfen işten çıkış işleminizi yapmayı unutmayın!`,
+          targetMode: 'custom',
+          targetUserIds: [record.userId],
+          companyCode: comp,
+          url: 'https://saha-takip-beige.vercel.app/?tab=staff_tracking',
+          sendAfter: new Date(target5mMs).toISOString(),
+          collapseId: `shift_5m_${dateStr}_${cleanEndKey}_${record.userId}`,
+          multiChannelGuarantee: true,
+        });
+        const id5 = res5m?.data?.id;
+        if (id5 && id5 !== 'deduped' && id5 !== 'dispatched' && id5 !== 'tenant_isolated') {
+          shift5mId = String(id5);
+        }
+      } catch (err) {
+        console.warn('[ShiftReminder] +5dk bulut yedek zamanlama hatası:', err);
+      }
+    }
+
+    if (target10mMs - now > 20000) {
+      try {
+        const res10m = await OneSignalService.sendPushNotification({
+          title: '⚠️ Vardiya Çıkış Uyarısı (10. Dakika)',
+          message: `Saat ${shiftEndStr} vardiyanız 10 dakika önce sona erdi ve hala işten çıkış yapmadınız! Lütfen işten çıkış işleminizi gerçekleştiriniz.`,
+          targetMode: 'custom',
+          targetUserIds: [record.userId],
+          companyCode: comp,
+          url: 'https://saha-takip-beige.vercel.app/?tab=staff_tracking',
+          sendAfter: new Date(target10mMs).toISOString(),
+          collapseId: `shift_10m_${dateStr}_${cleanEndKey}_${record.userId}`,
+          multiChannelGuarantee: true,
+        });
+        const id10 = res10m?.data?.id;
+        if (id10 && id10 !== 'deduped' && id10 !== 'dispatched' && id10 !== 'tenant_isolated') {
+          shift10mId = String(id10);
+        }
+      } catch (err) {
+        console.warn('[ShiftReminder] +10dk bulut yedek zamanlama hatası:', err);
+      }
+    }
+
+    if (typeof localStorage !== 'undefined' && (shift5mId || shift10mId)) {
+      try {
+        localStorage.setItem(`${CLOUD_ARMED_PREFIX}${record.id}_${cleanEndKey}`, '1');
+      } catch {}
+    }
+
     return {
-      shiftStaffId: undefined,
+      shift5mId,
+      shiftStaffId: shift5mId,
       shiftAdminId: undefined,
-      shift10mId: undefined,
+      shift10mId,
       shift20mId: undefined,
     };
+  },
+
+  /**
+   * Bugün zaten işe giriş yapmış (açık mesaisi süren) vardiya personeli için henüz OneSignal bulut
+   * çıkış yedekleri (+5dk / +10dk) kurulmamışsa (veya vardiya saati güncellenmişse) tek seferlik kurar.
+   */
+  async ensureActiveShiftBackupsArmed(params: {
+    attendanceRecords: AttendanceRecord[];
+    shifts: ShiftDefinition[];
+    shiftAssignments: ShiftAssignment[];
+    leaveRequests?: LeaveRequest[];
+    companyCode: string;
+    onUpdateRecord?: (record: AttendanceRecord) => void;
+  }): Promise<void> {
+    const {
+      attendanceRecords = [],
+      shifts,
+      shiftAssignments,
+      leaveRequests = [],
+      companyCode,
+      onUpdateRecord,
+    } = params;
+    if (!shiftAssignments || shiftAssignments.length === 0 || !onUpdateRecord) return;
+
+    const todayStr = this.getTodayDateString();
+    const now = Date.now();
+    const comp = (companyCode || 'POLATLAR').trim().toUpperCase();
+
+    for (const assignment of shiftAssignments) {
+      if (!assignment || !assignment.userId) continue;
+      const assigned = this.getAssignedShiftForToday(assignment.userId, shifts, shiftAssignments);
+      if (!assigned) continue;
+
+      const { shift } = assigned;
+      const timestamps = this.calculateShiftTimestamps(shift, assignment);
+      if (!timestamps) continue;
+
+      const { shiftStartMs, shiftEndMs, target5mMs, shiftEndMinutes } = timestamps;
+      if (now >= target5mMs - 30000) continue; // Vardiya bitişine 30sn'den az kaldıysa canlı kontrol devralır
+
+      const status = evaluateUserCheckoutStatus(
+        attendanceRecords,
+        leaveRequests,
+        assignment.userId,
+        todayStr,
+        shiftStartMs,
+        shiftEndMs,
+        shiftEndMinutes
+      );
+      if (!status.hasActiveCheckIn || !status.activeRecord) continue;
+
+      const rec = status.activeRecord;
+      if (rec.shiftCheckout5mNotificationId || rec.shiftCheckout10mNotificationId) continue;
+
+      const shiftEndStr = shift.endTime || assignment.endTime || '18:00';
+      const cleanEndKey = normalizeShiftTimeKey(shiftEndStr, '1800');
+      const armKey = `${rec.id}_${cleanEndKey}`;
+      if (inFlightArmKeys.has(armKey)) continue;
+
+      if (typeof localStorage !== 'undefined') {
+        try {
+          if (localStorage.getItem(`${CLOUD_ARMED_PREFIX}${armKey}`) === '1') continue;
+        } catch {}
+      }
+
+      inFlightArmKeys.add(armKey);
+      try {
+        const freshAll = await StorageService.getAttendanceRecords();
+        const freshRec = Array.isArray(freshAll) ? freshAll.find((r) => r && r.id === rec.id) : null;
+        if (!freshRec || freshRec.checkOutTime || freshRec.status === 'completed') continue;
+        if (freshRec.shiftCheckout5mNotificationId || freshRec.shiftCheckout10mNotificationId) {
+          if (typeof localStorage !== 'undefined') {
+            try {
+              localStorage.setItem(`${CLOUD_ARMED_PREFIX}${armKey}`, '1');
+            } catch {}
+          }
+          continue;
+        }
+
+        const scheduled = await this.scheduleShiftCheckoutReminders({
+          record: freshRec,
+          shift,
+          assignment,
+          companyCode: freshRec.companyCode || assignment.companyCode || comp,
+        });
+
+        if (scheduled.shift5mId || scheduled.shift10mId) {
+          onUpdateRecord({
+            ...freshRec,
+            shiftCheckout5mNotificationId: scheduled.shift5mId,
+            shiftCheckoutStaffNotificationId: scheduled.shift5mId,
+            shiftCheckout10mNotificationId: scheduled.shift10mId,
+          });
+        }
+      } catch {
+        // ignore transient network error; next cycle will retry
+      } finally {
+        inFlightArmKeys.delete(armKey);
+      }
+    }
   },
 
   /**
@@ -563,9 +745,10 @@ export const ShiftReminderService = {
           const k = localStorage.key(i);
           if (!k) continue;
           if (
-            (k.startsWith(LOCAL_CHECKIN_DEDUP_PREFIX) || k.startsWith(LOCAL_DEDUP_PREFIX)) &&
-            (!dateStr || k.includes(targetDate)) &&
-            userIds.some((uid) => uid && k.includes(uid))
+            k.startsWith(CLOUD_ARMED_PREFIX) ||
+            ((k.startsWith(LOCAL_CHECKIN_DEDUP_PREFIX) || k.startsWith(LOCAL_DEDUP_PREFIX)) &&
+              (!dateStr || k.includes(targetDate)) &&
+              userIds.some((uid) => uid && k.includes(uid)))
           ) {
             keysToRemove.push(k);
           }
@@ -580,7 +763,7 @@ export const ShiftReminderService = {
   },
 
   /**
-   * Cancels any legacy pre-scheduled notifications when staff checks out
+   * Cancels any scheduled OneSignal checkout notifications immediately + via persistent queue when staff checks out
    */
   cancelShiftCheckoutReminders(
     record: AttendanceRecord,
@@ -591,14 +774,25 @@ export const ShiftReminderService = {
     const dateStr = record.date || this.getTodayDateString();
 
     const idsToCancel = new Set<string>();
-    if (record.shiftCheckout5mNotificationId) idsToCancel.add(record.shiftCheckout5mNotificationId);
-    if (record.shiftCheckoutStaffNotificationId) idsToCancel.add(record.shiftCheckoutStaffNotificationId);
-    if (record.shiftCheckoutAdminNotificationId) idsToCancel.add(record.shiftCheckoutAdminNotificationId);
-    if (record.shiftCheckout10mNotificationId) idsToCancel.add(record.shiftCheckout10mNotificationId);
-    if (record.shiftCheckout20mNotificationId) idsToCancel.add(record.shiftCheckout20mNotificationId);
+    const collect = (raw?: string) => {
+      if (!raw) return;
+      String(raw)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .forEach((id) => idsToCancel.add(id));
+    };
 
-    for (const notifId of idsToCancel) {
-      FastActionAgent.enqueueCancelNotification(notifId, comp);
+    collect(record.shiftCheckout5mNotificationId);
+    collect(record.shiftCheckoutStaffNotificationId);
+    collect(record.shiftCheckoutAdminNotificationId);
+    collect(record.shiftCheckout10mNotificationId);
+    collect(record.shiftCheckout20mNotificationId);
+
+    if (idsToCancel.size > 0) {
+      const joinedIds = Array.from(idsToCancel).join(',');
+      OneSignalService.cancelNotification(joinedIds).catch(() => {});
+      FastActionAgent.enqueueCancelNotification(joinedIds, comp);
     }
 
     if (record.userId && shiftEndTime) {
@@ -611,10 +805,10 @@ export const ShiftReminderService = {
 
   /**
    * VARDİYA BAŞLANGIÇ (İŞE GİRİŞ) HATIRLATICISI (+15. DAKİKA):
-   * - Önceden zamanlanmaz; vardiya başlangıcından 15 dakika geçtikten sonra canlı veritabanı kontrolü yapılır.
+   * - Vardiya başlangıcından 15 dakika geçtikten sonra (+15dk .. +45dk penceresinde) canlı veritabanı kontrolü yapılır.
    * - Kullanıcı bugün işe giriş yapmışsa (onaylı veya yönetici onayı bekleyen) ya da onaylı izni varsa BİLDİRİM GİTMEZ.
-   * - Hala giriş yapmadıysa SADECE ilgili kullanıcıya bildirim gönderilir (Yöneticiye ASLA gitmez) ve
-   *   bulut Slot 23 kaydı ile aynı gün aynı vardiya saati için mükerrer bildirim gitmesi engellenir.
+   * - Hala giriş yapmadıysa SADECE ilgili kullanıcıya OneSignal çok kanallı donanım bildirimi gönderilir
+   *   (Yöneticiye ASLA gitmez) ve ancak OneSignal gönderimi başarılı olduktan sonra bulut Slot 23 kaydı mühürlenir.
    */
   async checkShiftCheckinReminders(params: ShiftReminderCheckParams): Promise<void> {
     const {
@@ -641,9 +835,9 @@ export const ShiftReminderService = {
 
     for (const assignment of shiftAssignments) {
       if (!assignment || !assignment.userId) continue;
-      // İstemci cihaz sadece kendi oturumu açık olan kullanıcının vardiyasını denetler;
-      // başka bir cihazın (örn: eski önbellekli telefon veya yönetici PC) diğer personele mükerrer push atmasını kesin olarak engeller!
-      if (currentUser?.id && assignment.userId !== currentUser.id) continue;
+
+      const assignComp = (assignment.companyCode || comp).trim().toUpperCase();
+      if (assignComp !== comp) continue;
 
       // 1. Bugün aktif vardiyası tanımlı mı kontrol et
       const assigned = this.getAssignedShiftForToday(assignment.userId, shifts, shiftAssignments);
@@ -658,14 +852,14 @@ export const ShiftReminderService = {
       // Vardiya başlangıcının üzerinden henüz 15 dakika geçmediyse bekle
       if (now < targetCheckIn15mMs) continue;
 
-      // +15dk vardiya giriş hatırlatması SADECE +15. dakika ile +30. dakika arasında çalışır (Saatler sonra ASLA tetiklenmez!)
-      if (now >= shiftEndMs || now - shiftStartMs > 30 * 60 * 1000) continue;
+      // +15dk vardiya giriş hatırlatması +15. dakika ile +45. dakika arasında çalışır (Saatler sonra ASLA tetiklenmez!)
+      if (now >= shiftEndMs || now - shiftStartMs > 45 * 60 * 1000) continue;
 
       const shiftStartStr = shift.startTime || assignment.startTime || '09:00';
       const cleanStartKey = normalizeShiftTimeKey(shiftStartStr, '0900');
       const cloudAlertKey = `checkin_15m_${todayStr}_${cleanStartKey}_${assignment.userId}`;
+      const isMe = currentUser?.id === assignment.userId;
 
-      // Yerel önbellekte (bu vardiya başlangıç saati için) veya devam eden istekte zaten gönderilmişse atla
       if (
         hasSentLocalCheckinAlert(todayStr, assignment.userId, '15m', cleanStartKey) ||
         inFlightAlertKeys.has(cloudAlertKey)
@@ -691,9 +885,14 @@ export const ShiftReminderService = {
       inFlightAlertKeys.add(cloudAlertKey);
 
       try {
+        const appUrl =
+          typeof window !== 'undefined' && window.location.origin
+            ? window.location.origin
+            : 'https://saha-takip-beige.vercel.app';
+        const title = '🔔 Vardiya Giriş Hatırlatması (15. Dakika)';
+        const message = `Saat ${shiftStartStr} vardiyanız 15 dakika önce başladı ancak henüz işe giriş yapmadınız. Lütfen işe giriş işleminizi yapmayı unutmayın!`;
+
         // CANLI VERİTABANI DOĞRULAMASI:
-        // Bildirim göndermeden hemen önce sunucudan/buluttan en güncel mesai kayıtlarını, izinleri
-        // ve gönderilmiş bildirim günlüğünü (Slot 23) çekerek başka cihazdan giriş yapılmadığını doğrula!
         try {
           if (!freshCloudRecords) {
             freshCloudRecords = await StorageService.getAttendanceRecords();
@@ -703,11 +902,6 @@ export const ShiftReminderService = {
           }
           if (!freshAlertLogs) {
             freshAlertLogs = await StorageService.getShiftAlertLogs(staffCompany);
-          }
-
-          if (freshAlertLogs && freshAlertLogs[cloudAlertKey]) {
-            markSentLocalCheckinAlert(todayStr, assignment.userId, '15m', cleanStartKey);
-            continue;
           }
 
           if (
@@ -723,28 +917,56 @@ export const ShiftReminderService = {
             markSentLocalCheckinAlert(todayStr, assignment.userId, '15m', cleanStartKey);
             continue;
           }
+
+          // Sunucu (shiftWatchdog) OneSignal bildirimini zaten gönderdiyse mükerrer push atma;
+          // ancak ilgili personelin ekranı açıksa uygulama içi toast/ses uyarısını 1 kez göster!
+          if (freshAlertLogs && freshAlertLogs[cloudAlertKey]) {
+            markSentLocalCheckinAlert(todayStr, assignment.userId, '15m', cleanStartKey);
+            if (isMe) {
+              NotificationService.playChime();
+              NotificationService.sendNotification(title, message, `${appUrl}/?tab=staff_tracking`, {
+                tag: cloudAlertKey,
+                skipIfVisible: false,
+              });
+              if (onShowToast) {
+                onShowToast({
+                  key: cloudAlertKey,
+                  title,
+                  body: message,
+                  tab: 'staff_tracking',
+                });
+              }
+            }
+            continue;
+          }
         } catch {
           // Canlı sunucu doğrulaması yapılamadıysa yanlış bildirim göndermemek için bu döngüyü atla
           continue;
         }
 
-        // Aynı gün aynı vardiya saati için ikinci kez bildirim gitmemesi adına hem yerel hem bulut Slot 23 anahtarını mühürle
-        markSentLocalCheckinAlert(todayStr, assignment.userId, '15m', cleanStartKey);
-        if (freshAlertLogs) {
-          freshAlertLogs[cloudAlertKey] = now;
+        // KRİTİK DÜZELTME: ÖNCE OneSignal donanım push bildirimini gönder, ANCAK başarılı olduktan sonra Slot 23'ü mühürle!
+        // Böylece arka plandaki bir tarayıcı sekmesi push atmadan Slot 23'ü mühürleyip sunucu bildirimini ASLA yutamaz!
+        const pushRes = await OneSignalService.sendPushNotification({
+          title,
+          message,
+          targetMode: 'custom',
+          targetUserIds: [assignment.userId],
+          companyCode: staffCompany,
+          url: 'https://saha-takip-beige.vercel.app/?tab=staff_tracking',
+          collapseId: `shift_in_15m_${todayStr}_${cleanStartKey}_${assignment.userId}`,
+          multiChannelGuarantee: true,
+        });
+
+        if (pushRes.success) {
+          markSentLocalCheckinAlert(todayStr, assignment.userId, '15m', cleanStartKey);
+          if (freshAlertLogs) {
+            freshAlertLogs[cloudAlertKey] = now;
+          }
+          await StorageService.markShiftAlertSent(cloudAlertKey, staffCompany);
         }
-        await StorageService.markShiftAlertSent(cloudAlertKey, staffCompany);
 
-        const appUrl =
-          typeof window !== 'undefined' && window.location.origin
-            ? window.location.origin
-            : 'https://saha-takip-beige.vercel.app';
-
-        const title = '🔔 Vardiya Giriş Hatırlatması (15. Dakika)';
-        const message = `Saat ${shiftStartStr} vardiyanız 15 dakika önce başladı ancak henüz işe giriş yapmadınız. Lütfen işe giriş işleminizi yapmayı unutmayın!`;
-
-        // Kullanıcı şu an sisteme bağlı olan personelin kendisi ise hem uygulama açıkken hem arka planda bildirim, ses ve toast göster!
-        if (currentUser?.id === assignment.userId) {
+        if (isMe) {
+          markSentLocalCheckinAlert(todayStr, assignment.userId, '15m', cleanStartKey);
           NotificationService.playChime();
           NotificationService.sendNotification(title, message, `${appUrl}/?tab=staff_tracking`, {
             tag: cloudAlertKey,
@@ -769,10 +991,8 @@ export const ShiftReminderService = {
    * VARDİYA BİTİŞ (İŞTEN ÇIKIŞ) HATIRLATICISI (+5. VE +10. DAKİKA):
    * - Yöneticiye (Admin) ASLA bildirim gönderilmez!
    * - Bugün aktif vardiyası olan ve onaylı izni bulunmayan personel, vardiya saati bittiği halde HALA çıkış yapmamışsa:
-   *   1) +5. dakikada (target5mMs) 1. çıkış hatırlatma bildirimi gönderilir.
+   *   1) +5. dakikada (target5mMs) 1. çıkış hatırlatma bildirimi (OneSignal donanım push + uygulama içi uyarı) gönderilir.
    *   2) +10. dakikada (target10mMs) hala çıkış yapmadıysa 2. çıkış uyarı bildirimi gönderilir.
-   * - Bellek içi attendanceRecords boş/eski olsa dahi vardiya bitiş penceresinde canlı veritabanı (Slot 6 + Slot 10 + Slot 23)
-   *   kontrol edilerek 100% doğrulukla çalışır.
    */
   async checkShiftCheckoutReminders(params: ShiftReminderCheckParams): Promise<void> {
     const {
@@ -800,7 +1020,9 @@ export const ShiftReminderService = {
 
     for (const assignment of shiftAssignments) {
       if (!assignment || !assignment.userId) continue;
-      if (currentUser?.id && assignment.userId !== currentUser.id) continue;
+
+      const assignComp = (assignment.companyCode || comp).trim().toUpperCase();
+      if (assignComp !== comp) continue;
 
       // 1. Bugün aktif vardiyası tanımlı mı kontrol et
       const assigned = this.getAssignedShiftForToday(assignment.userId, shifts, shiftAssignments);
@@ -815,11 +1037,12 @@ export const ShiftReminderService = {
       // Vardiya bitişinin üzerinden henüz 5 dakika geçmediyse kontrol etmeye gerek yok
       if (now < target5mMs) continue;
 
-      // Vardiya bitişi üzerinden 25 dakikadan fazla geçtiyse eski kontrolleri es geç
-      if (now - shiftEndMs > 25 * 60 * 1000) continue;
+      // Vardiya bitişi üzerinden 40 dakikadan fazla geçtiyse eski kontrolleri es geç
+      if (now - shiftEndMs > 40 * 60 * 1000) continue;
 
       const shiftEndStr = shift.endTime || assignment.endTime || '18:00';
       const cleanEndKey = normalizeShiftTimeKey(shiftEndStr, '1800');
+      const isMe = currentUser?.id === assignment.userId;
 
       const is5mLocalSent = hasSentLocalAlert(todayStr, assignment.userId, '5m', cleanEndKey);
       const is10mLocalSent = hasSentLocalAlert(todayStr, assignment.userId, '10m', cleanEndKey);
@@ -834,8 +1057,6 @@ export const ShiftReminderService = {
       const inFlightKey = needs10m ? cloudKey10m : cloudKey5m;
       if (inFlightAlertKeys.has(inFlightKey)) continue;
 
-      // Bellek içi hızlı ön kontrol: SADECE kullanıcı bu vardiya için zaten kesin çıkış yapmışsa veya onaylı izinliyse atla!
-      // (Bellekte henüz kayıt yoksa asla atlama; aşağıdaki canlı bulut doğrulaması en güncel kayıtları çekecek!)
       const memStatus = evaluateUserCheckoutStatus(
         attendanceRecords,
         leaveRequests,
@@ -861,9 +1082,15 @@ export const ShiftReminderService = {
       inFlightAlertKeys.add(inFlightKey);
 
       try {
-        // CANLI VERİTABANI DOĞRULAMASI:
-        // Bildirim göndermeden hemen önce sunucudan/buluttan en güncel mesai kayıtlarını, izinleri
-        // ve Slot 23 bildirim günlüğünü çekerek personelin başka bir cihazdan çıkış yapıp yapmadığını doğrula!
+        const appUrl =
+          typeof window !== 'undefined' && window.location.origin
+            ? window.location.origin
+            : 'https://saha-takip-beige.vercel.app';
+        const title5m = '🔔 Vardiya Çıkış Hatırlatması (5. Dakika)';
+        const msg5m = `Saat ${shiftEndStr} vardiyanız 5 dakika önce sona erdi ancak henüz işten çıkış yapmadınız. Lütfen işten çıkış işleminizi yapmayı unutmayın!`;
+        const title10m = '⚠️ Vardiya Çıkış Uyarısı (10. Dakika)';
+        const msg10m = `Saat ${shiftEndStr} vardiyanız 10 dakika önce sona erdi ve hala işten çıkış yapmadınız! Lütfen işten çıkış işleminizi gerçekleştiriniz.`;
+
         let activeRecord = memStatus.activeRecord;
         try {
           if (!freshCloudRecords) {
@@ -874,18 +1101,6 @@ export const ShiftReminderService = {
           }
           if (!freshAlertLogs) {
             freshAlertLogs = await StorageService.getShiftAlertLogs(staffCompany);
-          }
-
-          if (freshAlertLogs) {
-            if (needs5m && freshAlertLogs[cloudKey5m]) {
-              markSentLocalAlert(todayStr, assignment.userId, '5m', cleanEndKey);
-              markSentLocalAlert(todayStr, assignment.userId, 'staff', cleanEndKey);
-              continue;
-            }
-            if (needs10m && freshAlertLogs[cloudKey10m]) {
-              markSentLocalAlert(todayStr, assignment.userId, '10m', cleanEndKey);
-              continue;
-            }
           }
 
           const liveStatus = evaluateUserCheckoutStatus(
@@ -903,46 +1118,87 @@ export const ShiftReminderService = {
           }
 
           activeRecord = liveStatus.activeRecord || activeRecord;
+
+          if (freshAlertLogs) {
+            if (needs5m && freshAlertLogs[cloudKey5m]) {
+              markSentLocalAlert(todayStr, assignment.userId, '5m', cleanEndKey);
+              markSentLocalAlert(todayStr, assignment.userId, 'staff', cleanEndKey);
+              if (isMe) {
+                NotificationService.playChime();
+                NotificationService.sendNotification(title5m, msg5m, `${appUrl}/?tab=staff_tracking`, {
+                  tag: cloudKey5m,
+                  skipIfVisible: false,
+                });
+                if (onShowToast) {
+                  onShowToast({ key: cloudKey5m, title: title5m, body: msg5m, tab: 'staff_tracking' });
+                }
+              }
+              continue;
+            }
+            if (needs10m && freshAlertLogs[cloudKey10m]) {
+              markSentLocalAlert(todayStr, assignment.userId, '10m', cleanEndKey);
+              if (isMe) {
+                NotificationService.playChime();
+                NotificationService.sendNotification(title10m, msg10m, `${appUrl}/?tab=staff_tracking`, {
+                  tag: cloudKey10m,
+                  skipIfVisible: false,
+                });
+                if (onShowToast) {
+                  onShowToast({ key: cloudKey10m, title: title10m, body: msg10m, tab: 'staff_tracking' });
+                }
+              }
+              continue;
+            }
+          }
         } catch {
-          // Canlı sunucu doğrulaması yapılamadıysa yanlış bildirim göndermemek için bu döngüyü atla
           continue;
         }
 
-        const appUrl =
-          typeof window !== 'undefined' && window.location.origin
-            ? window.location.origin
-            : 'https://saha-takip-beige.vercel.app';
-
         // --- KONTROL 1: VARDİYA BİTİMİNDEN 5 DAKİKA SONRA (SADECE PERSONELE 1. BİLDİRİM) ---
         if (needs5m) {
-          markSentLocalAlert(todayStr, assignment.userId, '5m', cleanEndKey);
-          markSentLocalAlert(todayStr, assignment.userId, 'staff', cleanEndKey);
-          if (freshAlertLogs) {
-            freshAlertLogs[cloudKey5m] = now;
+          if (activeRecord?.shiftCheckout5mNotificationId) {
+            OneSignalService.cancelNotification(activeRecord.shiftCheckout5mNotificationId).catch(() => {});
           }
-          await StorageService.markShiftAlertSent(cloudKey5m, staffCompany);
 
-          const title = '🔔 Vardiya Çıkış Hatırlatması (5. Dakika)';
-          const message = `Saat ${shiftEndStr} vardiyanız 5 dakika önce sona erdi ancak henüz işten çıkış yapmadınız. Lütfen işten çıkış işleminizi yapmayı unutmayın!`;
+          const pushRes = await OneSignalService.sendPushNotification({
+            title: title5m,
+            message: msg5m,
+            targetMode: 'custom',
+            targetUserIds: [assignment.userId],
+            companyCode: staffCompany,
+            url: 'https://saha-takip-beige.vercel.app/?tab=staff_tracking',
+            collapseId: `shift_5m_${todayStr}_${cleanEndKey}_${assignment.userId}`,
+            multiChannelGuarantee: true,
+          });
 
-          // Kullanıcı şu an sisteme bağlı olan personelin kendisi ise yerel bildirim, ses ve toast göster
-          if (currentUser?.id === assignment.userId) {
+          if (pushRes.success) {
+            markSentLocalAlert(todayStr, assignment.userId, '5m', cleanEndKey);
+            markSentLocalAlert(todayStr, assignment.userId, 'staff', cleanEndKey);
+            if (freshAlertLogs) {
+              freshAlertLogs[cloudKey5m] = now;
+            }
+            await StorageService.markShiftAlertSent(cloudKey5m, staffCompany);
+          }
+
+          if (isMe) {
+            markSentLocalAlert(todayStr, assignment.userId, '5m', cleanEndKey);
+            markSentLocalAlert(todayStr, assignment.userId, 'staff', cleanEndKey);
             NotificationService.playChime();
-            NotificationService.sendNotification(title, message, `${appUrl}/?tab=staff_tracking`, {
+            NotificationService.sendNotification(title5m, msg5m, `${appUrl}/?tab=staff_tracking`, {
               tag: cloudKey5m,
               skipIfVisible: false,
             });
             if (onShowToast) {
               onShowToast({
                 key: cloudKey5m,
-                title,
-                body: message,
+                title: title5m,
+                body: msg5m,
                 tab: 'staff_tracking',
               });
             }
           }
 
-          if (activeRecord && onUpdateRecord) {
+          if (activeRecord && onUpdateRecord && pushRes.success) {
             onUpdateRecord({
               ...activeRecord,
               shiftCheckout5mNotified: true,
@@ -955,35 +1211,51 @@ export const ShiftReminderService = {
 
         // --- KONTROL 2: VARDİYA BİTİMİNDEN 10 DAKİKA SONRA (SADECE PERSONELE 2. BİLDİRİM) ---
         if (needs10m) {
-          markSentLocalAlert(todayStr, assignment.userId, '5m', cleanEndKey);
-          markSentLocalAlert(todayStr, assignment.userId, 'staff', cleanEndKey);
-          markSentLocalAlert(todayStr, assignment.userId, '10m', cleanEndKey);
-          if (freshAlertLogs) {
-            freshAlertLogs[cloudKey10m] = now;
+          if (activeRecord?.shiftCheckout10mNotificationId) {
+            OneSignalService.cancelNotification(activeRecord.shiftCheckout10mNotificationId).catch(() => {});
           }
-          await StorageService.markShiftAlertSent(cloudKey10m, staffCompany);
 
-          const title = '⚠️ Vardiya Çıkış Uyarısı (10. Dakika)';
-          const message = `Saat ${shiftEndStr} vardiyanız 10 dakika önce sona erdi ve hala işten çıkış yapmadınız! Lütfen işten çıkış işleminizi gerçekleştiriniz.`;
+          const pushRes = await OneSignalService.sendPushNotification({
+            title: title10m,
+            message: msg10m,
+            targetMode: 'custom',
+            targetUserIds: [assignment.userId],
+            companyCode: staffCompany,
+            url: 'https://saha-takip-beige.vercel.app/?tab=staff_tracking',
+            collapseId: `shift_10m_${todayStr}_${cleanEndKey}_${assignment.userId}`,
+            multiChannelGuarantee: true,
+          });
 
-          // Kullanıcı şu an sisteme bağlı olan personelin kendisi ise yerel bildirim, ses ve toast göster
-          if (currentUser?.id === assignment.userId) {
+          if (pushRes.success) {
+            markSentLocalAlert(todayStr, assignment.userId, '5m', cleanEndKey);
+            markSentLocalAlert(todayStr, assignment.userId, 'staff', cleanEndKey);
+            markSentLocalAlert(todayStr, assignment.userId, '10m', cleanEndKey);
+            if (freshAlertLogs) {
+              freshAlertLogs[cloudKey10m] = now;
+            }
+            await StorageService.markShiftAlertSent(cloudKey10m, staffCompany);
+          }
+
+          if (isMe) {
+            markSentLocalAlert(todayStr, assignment.userId, '5m', cleanEndKey);
+            markSentLocalAlert(todayStr, assignment.userId, 'staff', cleanEndKey);
+            markSentLocalAlert(todayStr, assignment.userId, '10m', cleanEndKey);
             NotificationService.playChime();
-            NotificationService.sendNotification(title, message, `${appUrl}/?tab=staff_tracking`, {
+            NotificationService.sendNotification(title10m, msg10m, `${appUrl}/?tab=staff_tracking`, {
               tag: cloudKey10m,
               skipIfVisible: false,
             });
             if (onShowToast) {
               onShowToast({
                 key: cloudKey10m,
-                title,
-                body: message,
+                title: title10m,
+                body: msg10m,
                 tab: 'staff_tracking',
               });
             }
           }
 
-          if (activeRecord && onUpdateRecord) {
+          if (activeRecord && onUpdateRecord && pushRes.success) {
             onUpdateRecord({
               ...activeRecord,
               shiftCheckout5mNotified: true,

@@ -4264,6 +4264,40 @@ export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return newShift;
   };
 
+  const clearScheduledShiftBackupsForUsers = (targetUserIds: string[]) => {
+    if (!targetUserIds || targetUserIds.length === 0) return;
+    const uidSet = new Set(targetUserIds);
+    setAttendanceRecords((prev) => {
+      let mutated = false;
+      const next = prev.map((r) => {
+        if (
+          r &&
+          uidSet.has(r.userId) &&
+          !r.checkOutTime &&
+          r.status !== 'completed' &&
+          (r.shiftCheckout5mNotificationId ||
+            r.shiftCheckoutStaffNotificationId ||
+            r.shiftCheckout10mNotificationId)
+        ) {
+          ShiftReminderService.cancelShiftCheckoutReminders(r, compCode);
+          mutated = true;
+          return {
+            ...r,
+            shiftCheckout5mNotificationId: undefined,
+            shiftCheckoutStaffNotificationId: undefined,
+            shiftCheckout10mNotificationId: undefined,
+          };
+        }
+        return r;
+      });
+      if (mutated) {
+        StorageService.saveAttendanceRecordsLocal(next).catch(() => {});
+        FastActionAgent.enqueueAttendanceSync(compCode, next);
+      }
+      return mutated ? next : prev;
+    });
+  };
+
   const updateShift = async (id: string, updates: Partial<ShiftDefinition>): Promise<void> => {
     const updatedShifts = shifts.map((s) =>
       s.id === id ? { ...s, ...updates, updatedAt: Date.now() } : s
@@ -4285,6 +4319,7 @@ export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
     setShiftAssignments(updatedAssignments);
     if (affectedUserIds.length > 0) {
+      clearScheduledShiftBackupsForUsers(affectedUserIds);
       ShiftReminderService.resetShiftAlertsForUsers(affectedUserIds, undefined, compCode);
     }
     await StorageService.saveShiftData({
@@ -4294,6 +4329,10 @@ export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const deleteShift = async (id: string): Promise<void> => {
+    const removedUserIds = shiftAssignments.filter((a) => a.shiftId === id).map((a) => a.userId);
+    if (removedUserIds.length > 0) {
+      clearScheduledShiftBackupsForUsers(removedUserIds);
+    }
     const updatedShifts = shifts.filter((s) => s.id !== id);
     const updatedAssignments = shiftAssignments.filter((a) => a.shiftId !== id);
     setShifts(updatedShifts);
@@ -4338,6 +4377,7 @@ export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     setShiftAssignments(updatedAssignments);
+    clearScheduledShiftBackupsForUsers([userId]);
     ShiftReminderService.resetShiftAlertsForUsers([userId], undefined, compCode);
     await StorageService.saveShiftData({
       definitions: shifts,
@@ -4346,6 +4386,7 @@ export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const removeUserShift = async (userId: string): Promise<void> => {
+    clearScheduledShiftBackupsForUsers([userId]);
     const updatedAssignments = shiftAssignments.filter((a) => a.userId !== userId);
     setShiftAssignments(updatedAssignments);
     await StorageService.saveShiftData({
@@ -5414,20 +5455,23 @@ export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ child
       ShiftReminderService.scheduleShiftCheckoutReminders({
         record,
         shift: assigned.shift,
+        assignment: assigned.assignment,
         companyCode: compCode,
-      }).then(({ shiftStaffId, shiftAdminId, shift10mId, shift20mId }) => {
-        const sId = shiftStaffId || shift10mId;
+      }).then(({ shift5mId, shiftStaffId, shiftAdminId, shift10mId, shift20mId }) => {
+        const s5 = shift5mId || shiftStaffId;
+        const s10 = shift10mId;
         const aId = shiftAdminId || shift20mId;
-        if (sId || aId) {
+        if (s5 || s10 || aId) {
           setAttendanceRecords((prev) => {
             const idx = prev.findIndex((r) => r.id === record.id);
             if (idx === -1) return prev;
             const updated = [...prev];
             updated[idx] = {
               ...updated[idx],
-              shiftCheckoutStaffNotificationId: sId,
+              shiftCheckout5mNotificationId: s5,
+              shiftCheckoutStaffNotificationId: s5,
               shiftCheckoutAdminNotificationId: aId,
-              shiftCheckout10mNotificationId: sId,
+              shiftCheckout10mNotificationId: s10,
               shiftCheckout20mNotificationId: aId,
             };
             StorageService.saveAttendanceRecordsLocal(updated).catch(() => {});
@@ -6759,20 +6803,23 @@ export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ child
         ShiftReminderService.scheduleShiftCheckoutReminders({
           record: updatedRecord,
           shift: assigned.shift,
+          assignment: assigned.assignment,
           companyCode: record.companyCode || compCode,
-        }).then(({ shiftStaffId, shiftAdminId, shift10mId, shift20mId }) => {
-          const sId = shiftStaffId || shift10mId;
+        }).then(({ shift5mId, shiftStaffId, shiftAdminId, shift10mId, shift20mId }) => {
+          const s5 = shift5mId || shiftStaffId;
+          const s10 = shift10mId;
           const aId = shiftAdminId || shift20mId;
-          if (sId || aId) {
+          if (s5 || s10 || aId) {
             setAttendanceRecords((prev) => {
               const i = prev.findIndex((r) => r.id === updatedRecord.id);
               if (i === -1) return prev;
               const up = [...prev];
               up[i] = {
                 ...up[i],
-                shiftCheckoutStaffNotificationId: sId,
+                shiftCheckout5mNotificationId: s5,
+                shiftCheckoutStaffNotificationId: s5,
                 shiftCheckoutAdminNotificationId: aId,
-                shiftCheckout10mNotificationId: sId,
+                shiftCheckout10mNotificationId: s10,
                 shiftCheckout20mNotificationId: aId,
               };
               FastActionAgent.enqueueAttendanceSync(record.companyCode || compCode, up);
@@ -8616,7 +8663,29 @@ export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
     };
 
+    const handleSyncUpdatedRecord = (updatedRecord: AttendanceRecord) => {
+      setAttendanceRecords((prev) => {
+        const idx = prev.findIndex((r) => r.id === updatedRecord.id);
+        if (idx === -1) return prev;
+        const updated = [...prev];
+        updated[idx] = updatedRecord;
+        StorageService.saveAttendanceRecordsLocal(updated).catch(() => {});
+        FastActionAgent.enqueueAttendanceSync(compCode, updated);
+        return updated;
+      });
+    };
+
     const runShiftRemindersWatcher = () => {
+      // 0. Açık mesaisi devam eden vardiya personeli için OneSignal bulut çıkış yedeklerini (+5dk / +10dk) silahlandır
+      ShiftReminderService.ensureActiveShiftBackupsArmed({
+        attendanceRecords,
+        shifts,
+        shiftAssignments,
+        leaveRequests,
+        companyCode: compCode,
+        onUpdateRecord: handleSyncUpdatedRecord,
+      });
+
       // 1. Vardiya Başlangıç (+15. dakika) İşe Giriş Hatırlatıcısı
       ShiftReminderService.checkShiftCheckinReminders({
         attendanceRecords,
@@ -8638,16 +8707,7 @@ export const StorageProvider: React.FC<{ children: React.ReactNode }> = ({ child
         companyCode: compCode,
         currentUser: user || undefined,
         onShowToast: handleToast,
-        onUpdateRecord: (updatedRecord) => {
-          setAttendanceRecords((prev) => {
-            const idx = prev.findIndex((r) => r.id === updatedRecord.id);
-            if (idx === -1) return prev;
-            const updated = [...prev];
-            updated[idx] = updatedRecord;
-            FastActionAgent.enqueueAttendanceSync(compCode, updated);
-            return updated;
-          });
-        },
+        onUpdateRecord: handleSyncUpdatedRecord,
       });
     };
 

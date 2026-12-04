@@ -66,14 +66,21 @@ app.disable('x-powered-by');
 function isTrustedHostName(host) {
   if (!host) return false;
   const clean = String(host).toLowerCase().trim();
-  return (
+  if (
     clean === 'saha-takip-beige.vercel.app' ||
     (clean.startsWith('saha-takip-') && clean.endsWith('.vercel.app')) ||
     clean === '81.213.219.69' ||
+    clean === 'ofis' ||
     clean === 'localhost' ||
     clean === '127.0.0.1' ||
     clean === '[::1]'
-  );
+  ) {
+    return true;
+  }
+  if (/^(192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})$/.test(clean)) {
+    return true;
+  }
+  return false;
 }
 
 function isLoopbackIp(req) {
@@ -414,15 +421,49 @@ app.post('/api/standard_tasks/:id', async (req, res) => {
                     mergedRec.status = ex.status;
                     mergedRec.workDurationMinutes = ex.workDurationMinutes;
                     mergedRec.isOnBreak = false;
-                  } else if (!ex.checkOutTime && inc.checkOutTime && inc.date === todayIso && inc.userRole !== 'admin') {
+                  } else if (
+                    !ex.checkOutTime &&
+                    (inc.checkOutTime ||
+                      inc.status === 'completed' ||
+                      inc.status === 'pending_checkout_approval')
+                  ) {
+                    // Personel işten çıkış yaptığında (telefon ekranını hemen kilitlese bile) zamanlanmış +5dk/+10dk OneSignal çıkış yedeklerini sunucudan kesin olarak iptal et!
+                    const cancelSet = new Set();
+                    for (const src of [ex, inc]) {
+                      for (const field of [
+                        'shiftCheckout5mNotificationId',
+                        'shiftCheckoutStaffNotificationId',
+                        'shiftCheckout10mNotificationId',
+                        'shiftCheckoutAdminNotificationId',
+                        'shiftCheckout20mNotificationId',
+                      ]) {
+                        if (src && src[field]) {
+                          String(src[field])
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean)
+                            .forEach((id) => cancelSet.add(id));
+                        }
+                      }
+                    }
+                    if (cancelSet.size > 0) {
+                      const joinedCancelIds = Array.from(cancelSet).join(',');
+                      fetch(
+                        `http://127.0.0.1:${PORT}/api/send-notification?id=${encodeURIComponent(joinedCancelIds)}`,
+                        { method: 'DELETE' }
+                      ).catch(() => {});
+                    }
+
                     // Yeni çıkış yapıldıysa sunucu garantili yönetici bildirimi planla
-                    const isPendingOut = inc.status === 'pending_checkout_approval' || inc.checkOutApprovalStatus === 'pending';
-                    scheduleGuaranteedAdminPush(
-                      `att_out_${inc.id}`,
-                      isPendingOut ? '⚠️ Konum Dışı Çıkış Onayı' : '🔴 Personel İşten Çıkış Yaptı',
-                      `${inc.userName || 'Personel'} mesaisini tamamladı ve işten çıkış yaptı.`,
-                      'staff_tracking'
-                    );
+                    if (inc.date === todayIso && inc.userRole !== 'admin') {
+                      const isPendingOut = inc.status === 'pending_checkout_approval' || inc.checkOutApprovalStatus === 'pending';
+                      scheduleGuaranteedAdminPush(
+                        `att_out_${inc.id}`,
+                        isPendingOut ? '⚠️ Konum Dışı Çıkış Onayı' : '🔴 Personel İşten Çıkış Yaptı',
+                        `${inc.userName || 'Personel'} mesaisini tamamladı ve işten çıkış yaptı.`,
+                        'staff_tracking'
+                      );
+                    }
                   }
 
                   // Eğer sunucuda yönetici onay/ret kararı varsa, eski 'pending' onu ezemez

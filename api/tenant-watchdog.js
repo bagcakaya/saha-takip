@@ -84,8 +84,10 @@ function checkWatchdogRate(req) {
 const KNOWN_POLATLAR_SUBS = [
   '89bcd97c-28f4-4b7e-a70f-fb3748004de8',
   '2dfc8e02-5d2f-44b1-a38d-43c0d0b46872',
+  '632f4b28-30b7-4fd3-8ed3-5ba5d186dded',
   '49243a90-8287-4363-8e19-3408dded8e7d',
   'f6404c9d-7e09-45cb-8912-b641db201343',
+  'f8318d97-802a-4416-8f07-1010e61a5ca7',
 ];
 
 const KNOWN_POLATLAR_USERS = [
@@ -282,7 +284,42 @@ function computeShiftWindowTimestamps(dateStr, dayOfWeek, currentMinutes, shift,
   };
 }
 
+async function readLocalServerSlotData(slotId) {
+  try {
+    const res = await fetchWithTimeout(
+      `${LOCAL_SERVER_URL}/api/standard_tasks/${slotId}`,
+      {
+        headers: {
+          Accept: 'application/json',
+          'X-Saha-Client-Token': 'saha-watchdog-v2',
+        },
+      },
+      6000
+    );
+    if (res.status === 404) return { __notFound: true };
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (!json) return null;
+    if (json.notFound) return { __notFound: true };
+    if (!Array.isArray(json.tasks) || json.tasks.length === 0) return [];
+    if (typeof json.tasks[0] === 'string') {
+      const raw = json.tasks.join('');
+      return raw ? JSON.parse(raw) : [];
+    }
+    return json.tasks;
+  } catch {
+    return null;
+  }
+}
+
 async function readSupabaseSlotData(slotId) {
+  const localData = await readLocalServerSlotData(slotId);
+  if (localData !== null) {
+    if (localData && typeof localData === 'object' && localData.__notFound) {
+      return { __notFound: true };
+    }
+    return localData;
+  }
   try {
     const rows = await supabaseGet('standard_tasks', `id=eq.${slotId}&select=id,tasks`);
     if (!Array.isArray(rows) || !rows[0] || !Array.isArray(rows[0].tasks)) return null;
@@ -582,11 +619,11 @@ async function runCloudShiftWatchdog() {
       const inCheckinWindow =
         clock.nowMs >= win.targetCheckIn15mMs &&
         clock.nowMs < win.shiftEndMs &&
-        clock.nowMs - win.shiftStartMs <= 30 * 60 * 1000;
+        clock.nowMs - win.shiftStartMs <= 45 * 60 * 1000;
 
       const inCheckoutWindow =
         clock.nowMs >= win.target5mMs &&
-        clock.nowMs - win.shiftEndMs <= 25 * 60 * 1000;
+        clock.nowMs - win.shiftEndMs <= 40 * 60 * 1000;
 
       if (inCheckinWindow || inCheckoutWindow) {
         activeCandidates.push({
@@ -607,30 +644,40 @@ async function runCloudShiftWatchdog() {
     const alertLogSlotId = getSlotIdForCompany(23, company.code, company.id);
 
     const [attendanceRecords, leaveRequests, supaDevices, rawAlertLogs] = await Promise.all([
-      readSupabaseSlotData(attSlotId).catch(() => []),
-      readSupabaseSlotData(leaveSlotId).catch(() => []),
-      readSupabaseSlotData(devSlotId).catch(() => []),
-      readSupabaseSlotData(alertLogSlotId).catch(() => ({})),
+      readSupabaseSlotData(attSlotId),
+      readSupabaseSlotData(leaveSlotId),
+      readSupabaseSlotData(devSlotId),
+      readSupabaseSlotData(alertLogSlotId),
     ]);
 
+    if (attendanceRecords === null || !Array.isArray(attendanceRecords)) continue;
+    if (company.code === 'POLATLAR' && attendanceRecords.length === 0) continue;
+    if (rawAlertLogs === null) continue;
+
+    const safeLeaves = Array.isArray(leaveRequests) ? leaveRequests : [];
     const alertLogs =
-      rawAlertLogs && typeof rawAlertLogs === 'object' && !Array.isArray(rawAlertLogs)
+      rawAlertLogs && typeof rawAlertLogs === 'object' && !Array.isArray(rawAlertLogs) && !rawAlertLogs.__notFound
         ? { ...rawAlertLogs }
         : {};
     let alertLogsDirty = false;
     let attendanceDirty = false;
-    const updatedAttendance = Array.isArray(attendanceRecords) ? [...attendanceRecords] : [];
+    const updatedAttendance = [...attendanceRecords];
 
     const getSubIdsForUser = (uid) => {
-      const subSet = new Set();
-      if (Array.isArray(supaDevices)) {
-        for (const d of supaDevices) {
-          if (d && d.userId === uid && d.pushSubscriptionId) {
-            subSet.add(d.pushSubscriptionId);
-          }
-        }
-      }
-      return Array.from(subSet);
+      if (!Array.isArray(supaDevices)) return [];
+      const sorted = supaDevices
+        .filter(
+          (d) =>
+            d &&
+            d.userId === uid &&
+            d.pushSubscriptionId &&
+            !String(d.pushSubscriptionId).startsWith('SQL-')
+        )
+        .sort(
+          (a, b) =>
+            new Date(b.lastSeen || 0).getTime() - new Date(a.lastSeen || 0).getTime()
+        );
+      return Array.from(new Set(sorted.map((d) => d.pushSubscriptionId))).slice(0, 3);
     };
 
     const pruneOldAlertLogs = () => {
@@ -664,7 +711,7 @@ async function runCloudShiftWatchdog() {
         if (!alertLogs[checkinKey]) {
           const alreadyIn = isCheckedInOrExcused(
             updatedAttendance,
-            leaveRequests,
+            safeLeaves,
             uid,
             clock.dateStr,
             shiftStartMs,
@@ -700,12 +747,13 @@ async function runCloudShiftWatchdog() {
           !alertLogs[key5m];
         const needs10m =
           clock.nowMs >= target10mMs &&
+          clock.nowMs <= shiftEndMs + 40 * 60 * 1000 &&
           !alertLogs[key10m];
 
         if (needs5m || needs10m) {
           const checkoutStatus = evaluateUserCheckoutStatus(
             updatedAttendance,
-            leaveRequests,
+            safeLeaves,
             uid,
             clock.dateStr,
             shiftStartMs,
@@ -823,19 +871,20 @@ export default async function handler(req, res) {
     }
 
     // 1. Load users from Slot 101 to build authoritative user -> company map
-    const slot101 = await supabaseGet('standard_tasks', 'id=eq.101&select=*');
-    const rawUsers = slot101[0]?.tasks?.join('');
-    const users = rawUsers ? JSON.parse(rawUsers) : [];
+    const users = await readSupabaseSlotData(101);
     const userCompanyMap = new Map();
-    users.forEach((u) => {
-      userCompanyMap.set(u.id, (u.companyCode || 'POLATLAR').trim().toUpperCase());
-    });
+    if (Array.isArray(users)) {
+      users.forEach((u) => {
+        if (u && u.id) {
+          userCompanyMap.set(u.id, (u.companyCode || 'POLATLAR').trim().toUpperCase());
+        }
+      });
+    }
 
     // 2. Audit Slot 28 (NESACOCUK registered devices)
     let nesaCleanedCount = 0;
-    const slot28 = await supabaseGet('standard_tasks', 'id=eq.28&select=*');
-    if (slot28[0]?.tasks) {
-      const dev28 = JSON.parse(slot28[0].tasks.join(''));
+    const dev28 = await readSupabaseSlotData(28);
+    if (Array.isArray(dev28)) {
       const initialCount = dev28.length;
 
       const cleanDev28 = dev28.filter((d) => {
@@ -864,9 +913,8 @@ export default async function handler(req, res) {
 
     // 3. Audit Slot 8 (POLATLAR registered devices)
     let polatlarCleanedCount = 0;
-    const slot8 = await supabaseGet('standard_tasks', 'id=eq.8&select=*');
-    if (slot8[0]?.tasks) {
-      const dev8 = JSON.parse(slot8[0].tasks.join(''));
+    const dev8 = await readSupabaseSlotData(8);
+    if (Array.isArray(dev8)) {
       const initialCount = dev8.length;
 
       const cleanDev8 = dev8.filter((d) => {

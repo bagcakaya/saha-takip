@@ -304,8 +304,10 @@ export default async function handler(req, res) {
       const polatlarSubs = [
         '89bcd97c-28f4-4b7e-a70f-fb3748004de8',
         '2dfc8e02-5d2f-44b1-a38d-43c0d0b46872',
+        '632f4b28-30b7-4fd3-8ed3-5ba5d186dded',
         '49243a90-8287-4363-8e19-3408dded8e7d',
         'f6404c9d-7e09-45cb-8912-b641db201343',
+        'f8318d97-802a-4416-8f07-1010e61a5ca7',
       ];
       const polatlarUserIds = [
         'admin-root',

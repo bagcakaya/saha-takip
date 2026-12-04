@@ -839,8 +839,8 @@ export const OneSignalService = {
       : [];
 
     // Robust deduplication cache (45-second window, persistent in LocalStorage across tabs & reloads)
-    // Scheduled alarms (sendAfter) are exempted from deduplication so alarms are never dropped!
-    const isScheduled = Boolean(sendAfter);
+    // Scheduled alarms (sendAfter / delaySeconds) are exempted from deduplication so alarms are never dropped!
+    const isScheduled = Boolean(sendAfter || (delaySeconds && delaySeconds > 0));
     if (!isScheduled) {
       const dedupKey = `${title.trim()}__${message.trim()}__${targetMode}__${cleanIds.slice().sort().join(',')}__${targetCompanyCode}`;
       const now = Date.now();
@@ -892,6 +892,7 @@ export const OneSignalService = {
     const polatlarSubs = [
       ...polatlarAdminSubs,
       '2dfc8e02-5d2f-44b1-a38d-43c0d0b46872',
+      '632f4b28-30b7-4fd3-8ed3-5ba5d186dded',
       'f6404c9d-7e09-45cb-8912-b641db201343',
       'f8318d97-802a-4416-8f07-1010e61a5ca7',
     ];
@@ -984,10 +985,18 @@ export const OneSignalService = {
       }
     }
 
-    // Also include any registered devices for these users from fastRegDevices
+    // Also include any registered devices for these users from fastRegDevices (sorted newest lastSeen first, excluding SQL- pseudo IDs)
     if (cleanIds.length > 0 && Array.isArray(fastRegDevices)) {
-      fastRegDevices.forEach((d) => {
-        if (d.pushSubscriptionId && d.userId && cleanIds.includes(d.userId)) {
+      const sortedRegDevs = [...fastRegDevices].sort(
+        (a, b) => new Date(b?.lastSeen || 0).getTime() - new Date(a?.lastSeen || 0).getTime()
+      );
+      sortedRegDevs.forEach((d) => {
+        if (
+          d.pushSubscriptionId &&
+          !String(d.pushSubscriptionId).startsWith('SQL-') &&
+          d.userId &&
+          cleanIds.includes(d.userId)
+        ) {
           if (targetCompanyCode !== 'POLATLAR' && polatlarSubs.includes(d.pushSubscriptionId)) {
             return;
           }
@@ -1001,7 +1010,9 @@ export const OneSignalService = {
       });
     }
 
-    let allHardwareSubIds = Array.from(new Set([...cleanSubIds, ...cachedSubIds]));
+    let allHardwareSubIds = Array.from(new Set([...cleanSubIds, ...cachedSubIds])).filter(
+      (sub) => Boolean(sub) && !String(sub).startsWith('SQL-')
+    );
     if (targetCompanyCode !== 'POLATLAR') {
       allHardwareSubIds = allHardwareSubIds.filter((sub) => !polatlarSubs.includes(sub));
     } else {
@@ -1611,6 +1622,9 @@ export const OneSignalService = {
     try {
       const res = await fetch(`/api/send-notification?id=${encodeURIComponent(notificationId)}`, {
         method: 'DELETE',
+        headers: {
+          'X-Saha-Client-Token': 'saha-web-client-v2',
+        },
         keepalive: true,
       });
       if (res.ok) {
@@ -1624,7 +1638,10 @@ export const OneSignalService = {
     try {
       const postRes = await fetch('/api/send-notification', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Saha-Client-Token': 'saha-web-client-v2',
+        },
         body: JSON.stringify({ action: 'cancel', id: notificationId }),
         keepalive: true,
       });
@@ -1635,28 +1652,26 @@ export const OneSignalService = {
       console.warn('POST cancel proxy failed:', e);
     }
 
-    // 3. Fallback to direct OneSignal REST API
-    if (ONESIGNAL_CONFIG.REST_API_KEY && ONESIGNAL_CONFIG.APP_ID) {
-      const ids = String(notificationId)
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      try {
-        await Promise.all(
-          ids.map((id) =>
-            fetch(`https://onesignal.com/api/v1/notifications/${id}?app_id=${ONESIGNAL_CONFIG.APP_ID}`, {
-              method: 'DELETE',
-              headers: {
-                Authorization: `Basic ${ONESIGNAL_CONFIG.REST_API_KEY}`,
-              },
-              keepalive: true,
-            })
-          )
-        );
+    // 3. Fallback to Local SQL Server /api/send-notification proxy
+    try {
+      const fallbackUrl =
+        typeof window !== 'undefined' && window.location.hostname !== '81.213.219.69'
+          ? '/api/proxy?endpoint=%2Fapi%2Fsend-notification&target=http%3A%2F%2F81.213.219.69%3A3001'
+          : 'http://81.213.219.69:3001/api/send-notification';
+      const localRes = await fetch(fallbackUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Saha-Client-Token': 'saha-web-client-v2',
+        },
+        body: JSON.stringify({ action: 'cancel', id: notificationId }),
+        keepalive: true,
+      });
+      if (localRes.ok) {
         return true;
-      } catch (directErr) {
-        console.warn('Direct OneSignal cancel API failed:', directErr);
       }
+    } catch (localErr) {
+      console.warn('Local server cancel fallback failed:', localErr);
     }
 
     return false;
